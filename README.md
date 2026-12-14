@@ -14,7 +14,7 @@ What you get:
 ## Install
 
 ```bash
-pip install "paddle-billing-kit @ git+https://<your-repo>/paddle-billing-kit.git"
+pip install "paddle-billing-kit @ git+https://github.com/vlajkovmilos-create/paddle-billing-kit.git@main"
 # or, while developing: pip install -e /path/to/paddle-billing-kit
 ```
 
