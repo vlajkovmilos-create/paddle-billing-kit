@@ -172,6 +172,28 @@ def log_event(event, subscription): ...
 
 Hooks run **after commit, at most once** per event. A failing hook is logged and does not trigger a retry. Keep hooks fast, or have them enqueue a task.
 
+### Transactional callbacks
+
+Use these when your own tables must change together with the billing state, for example an `accounts.status` column that the rest of your app reads. They are sync functions that get the package's `Session` and run **inside the same transaction**. If one raises, everything rolls back: the webhook answers 500 and Paddle retries. Async functions are rejected at registration.
+
+```python
+@billing.on_subscription_saved
+def sync_account(session, subscription):
+    # Runs on every stored state: webhook, change_plan and reconcile_all.
+    # It also runs when an out-of-order event was ignored, with the current row, so it must be idempotent.
+    subs = billing.get_subscriptions_sync(session, subscription.user_id)
+    account = session.get(Account, subscription.user_id)
+    account.status = "active" if any(s.status == "active" for s in subs) else "inactive"
+
+
+@billing.in_transaction("transaction.completed")  # "*" for every event type
+def reset_quota(session, event, subscription):
+    # Exactly once per processed event; not run for duplicates or skipped events.
+    ...
+```
+
+Derive host state from **all** of a user's subscriptions, not only the one passed in. Otherwise a late event for an old, canceled subscription can overwrite the state of a newer active one.
+
 ## Service API
 
 ```python

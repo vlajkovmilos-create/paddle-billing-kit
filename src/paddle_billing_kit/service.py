@@ -4,6 +4,7 @@ import logging
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter
@@ -25,6 +26,9 @@ from paddle_billing_kit.models import PaddleEvent, Subscription
 logger = logging.getLogger(__name__)
 
 Hook = Callable[[WebhookEvent, Subscription | None], Awaitable[None] | None]
+# Transactional callbacks: sync, run inside the same DB transaction as the change.
+SavedCallback = Callable[[Session, Subscription], None]
+TxHandler = Callable[[Session, WebhookEvent, Subscription | None], None]
 
 # Statuses where Paddle accepts item changes.
 _CHANGEABLE_STATUSES = frozenset({"active", "trialing"})
@@ -97,6 +101,8 @@ class PaddleBilling:
         self._current_user_id = current_user_id
         self._client = paddle_client
         self._hooks: dict[str, list[Hook]] = defaultdict(list)
+        self._saved_callbacks: list[SavedCallback] = []
+        self._tx_handlers: dict[str, list[TxHandler]] = defaultdict(list)
         self._router: APIRouter | None = None
 
     @property
@@ -115,6 +121,10 @@ class PaddleBilling:
         """Same as ``get_active_plan``, using the caller's sync session (and transaction)."""
         best = self._best_active(repository.list_user_subscriptions(session, str(user_id)))
         return best.plan if best and best.plan else self.settings.default_plan
+
+    def get_subscriptions_sync(self, session: Session, user_id: str | int) -> list[Subscription]:
+        """All stored subscriptions of a user, newest first (any status)."""
+        return repository.list_user_subscriptions(session, str(user_id))
 
     def require_plan(self, min_plan: str) -> Callable[..., Awaitable[str]]:
         """FastAPI dependency: 403 unless the current user's plan ranks >= ``min_plan``."""
@@ -193,7 +203,7 @@ class PaddleBilling:
         )
         # Store Paddle's answer right away; the subscription.updated webhook will confirm it.
         snapshot = SubscriptionSnapshot.from_entity(updated)
-        return await self._tx(lambda session: handlers.apply_snapshot(session, self.settings, snapshot))
+        return await self._tx(lambda session: self._save_snapshot(session, snapshot))
 
     async def reconcile_all(self) -> ReconcileReport:
         """Pull every subscription from Paddle and repair local state (run daily).
@@ -210,7 +220,7 @@ class PaddleBilling:
         def reconcile_one(session: Session, snapshot: SubscriptionSnapshot) -> bool:
             before = repository.get_subscription(session, snapshot.subscription_id)
             before_state = _state(before) if before else None
-            row = handlers.apply_snapshot(session, self.settings, snapshot)
+            row = self._save_snapshot(session, snapshot)
             return _state(row) != before_state
 
         snapshots = await sdk.call(fetch_all)
@@ -256,6 +266,44 @@ class PaddleBilling:
 
         return decorator
 
+    def on_subscription_saved(self, fn: SavedCallback) -> SavedCallback:
+        """Register ``fn(session, subscription)``, run in the same transaction every time a
+        subscription state is stored (webhook, ``change_plan``, ``reconcile_all``).
+
+        Use it to keep the host app's own tables in sync. It receives the current
+        stored row (also when an out-of-order event was ignored), so it must be
+        idempotent. Raising rolls the whole change back: the webhook answers 500
+        and Paddle retries.
+        """
+        _require_sync(fn)
+        self._saved_callbacks.append(fn)
+        return fn
+
+    def in_transaction(self, event_type: str) -> Callable[[TxHandler], TxHandler]:
+        """Register ``fn(session, event, subscription)`` for an event type (``"*"`` for all),
+        run inside the event's transaction, exactly once per successfully processed event.
+
+        Raising rolls the event back (500, Paddle retries).
+        """
+
+        def decorator(fn: TxHandler) -> TxHandler:
+            _require_sync(fn)
+            self._tx_handlers[event_type].append(fn)
+            return fn
+
+        return decorator
+
+    def _save_snapshot(
+        self, session: Session, snapshot: SubscriptionSnapshot, event_at: datetime | None = None
+    ) -> Subscription:
+        row = handlers.apply_snapshot(session, self.settings, snapshot, event_at)
+        self._run_saved_callbacks(session, row)
+        return row
+
+    def _run_saved_callbacks(self, session: Session, row: Subscription) -> None:
+        for callback in self._saved_callbacks:
+            callback(session, row)
+
     async def process_event(self, event: WebhookEvent) -> ProcessResult:
         """Idempotently apply a verified webhook event."""
         # Step 1: persist the delivery on its own, so a failed attempt stays visible.
@@ -285,6 +333,10 @@ class PaddleBilling:
         try:
             with session.begin_nested():
                 subscription = handlers.handle_event(session, self.settings, event)
+                if subscription is not None and event.event_type in handlers.SUBSCRIPTION_EVENTS:
+                    self._run_saved_callbacks(session, subscription)
+                for handler in [*self._tx_handlers.get(event.event_type, []), *self._tx_handlers.get("*", [])]:
+                    handler(session, event, subscription)
             stored.error = None
             result = ProcessResult.PROCESSED
         except SkipEvent as exc:
@@ -310,6 +362,11 @@ class PaddleBilling:
                     await result
             except Exception:
                 logger.exception("Paddle hook %r failed for event %s", hook, event.event_id)
+
+
+def _require_sync(fn: Callable[..., Any]) -> None:
+    if inspect.iscoroutinefunction(fn):
+        raise TypeError("transactional callbacks must be sync functions (they get a sync Session)")
 
 
 def _state(row: Subscription) -> tuple[Any, ...]:
