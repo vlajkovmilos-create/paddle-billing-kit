@@ -13,7 +13,7 @@ from paddle_billing_kit import (
 )
 from paddle_billing_kit.cli import main as cli_main
 
-from .conftest import make_settings
+from .conftest import db_scalar, make_settings
 from .factories import BASE_TIME, _item, subscription_data
 from .fake_paddle import FakePaddleClient
 
@@ -29,8 +29,7 @@ def billing(settings, session_factory, paddle):
 
 
 async def load(session_factory, sub_id) -> Subscription | None:
-    async with session_factory() as s:
-        return await s.scalar(select(Subscription).where(Subscription.paddle_subscription_id == sub_id))
+    return await db_scalar(session_factory, select(Subscription).where(Subscription.paddle_subscription_id == sub_id))
 
 
 # -- get_active_plan -------------------------------------------------------
@@ -178,10 +177,10 @@ async def test_reconcile_continues_after_item_error(billing, paddle, monkeypatch
     paddle.subscriptions.put(subscription_data(sub_id="sub_ok", user_id="u2"))
     original = handlers.apply_snapshot
 
-    async def flaky(session, settings, snapshot, *args):
+    def flaky(session, settings, snapshot, *args):
         if snapshot.subscription_id == "sub_bad":
             raise RuntimeError("boom")
-        return await original(session, settings, snapshot, *args)
+        return original(session, settings, snapshot, *args)
 
     monkeypatch.setattr(handlers, "apply_snapshot", flaky)
     report = await billing.reconcile_all()
@@ -198,7 +197,27 @@ def test_to_asyncpg_url_handles_neon_urls():
     assert to_asyncpg_url("postgres://u@h/db").startswith("postgresql+asyncpg://")
 
 
-def test_cli_reconcile(monkeypatch, database_url, engine, capsys):
+async def test_get_active_plan_sync_uses_callers_session(billing, seed, sync_engine):
+    from sqlalchemy.orm import Session
+
+    await seed(user_id="u1", price_ids=("pri_basic_m",))
+    with Session(sync_engine) as session:
+        assert billing.get_active_plan_sync(session, "u1") == "basic"
+        assert billing.get_active_plan_sync(session, "nobody") == "free"
+
+
+def test_rejects_unknown_session_factory(settings):
+    with pytest.raises(TypeError):
+        PaddleBilling(settings=settings, session_factory=lambda: None)
+
+
+@pytest.mark.parametrize("driver", ["asyncpg", "psycopg2"])
+def test_cli_reconcile(monkeypatch, database_url, engine, capsys, driver):
+    from paddle_billing_kit import cli
+
+    monkeypatch.setattr(cli, "_has_asyncpg", lambda: driver == "asyncpg")
+    if driver == "psycopg2":
+        database_url = database_url.replace("postgresql+asyncpg://", "postgresql://", 1)
     for key, value in {
         "PADDLE_API_KEY": "k",
         "PADDLE_CLIENT_TOKEN": "t",

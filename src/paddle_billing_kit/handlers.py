@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Any
 
 from paddle_billing.Entities.Subscription import Subscription as SdkSubscription
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
 from paddle_billing_kit import repository
 from paddle_billing_kit.config import PaddleSettings
@@ -142,15 +142,15 @@ def select_price(settings: PaddleSettings, price_ids: tuple[str, ...]) -> tuple[
     return (price_ids[0] if price_ids else None), None
 
 
-async def apply_snapshot(
-    session: AsyncSession,
+def apply_snapshot(
+    session: Session,
     settings: PaddleSettings,
     snapshot: SubscriptionSnapshot,
     event_at: datetime | None = None,
 ) -> Subscription:
     """Upsert a snapshot unless a newer state was already stored. Returns the current row."""
     # custom_data only seeds ownership; an existing row keeps its user_id.
-    existing_user_id = await repository.get_user_id_for_subscription(session, snapshot.subscription_id)
+    existing_user_id = repository.get_user_id_for_subscription(session, snapshot.subscription_id)
     user_id = existing_user_id or snapshot.user_id
     if user_id is None:
         raise SkipEvent(f"subscription {snapshot.subscription_id} has no custom_data.user_id")
@@ -163,7 +163,7 @@ async def apply_snapshot(
         )
 
     price_id, plan = select_price(settings, snapshot.price_ids)
-    row = await repository.upsert_subscription(
+    row = repository.upsert_subscription(
         session,
         user_id=user_id,
         paddle_customer_id=snapshot.customer_id,
@@ -177,21 +177,21 @@ async def apply_snapshot(
     )
     if row is None:
         logger.info("Ignoring stale state for %s", snapshot.subscription_id)
-        row = await repository.get_subscription(session, snapshot.subscription_id)
+        row = repository.get_subscription(session, snapshot.subscription_id)
         assert row is not None
     return row
 
 
-async def handle_event(session: AsyncSession, settings: PaddleSettings, event: WebhookEvent) -> Subscription | None:
+def handle_event(session: Session, settings: PaddleSettings, event: WebhookEvent) -> Subscription | None:
     """Apply one event inside the caller's transaction. Returns the affected subscription, if any."""
     if event.event_type in SUBSCRIPTION_EVENTS:
         snapshot = SubscriptionSnapshot.from_payload(event.data)
-        return await apply_snapshot(session, settings, snapshot, event.occurred_at)
+        return apply_snapshot(session, settings, snapshot, event.occurred_at)
 
     if event.event_type in TRANSACTION_EVENTS:
         # Status changes arrive as subscription.* events; transactions only feed hooks.
         subscription_id = event.data.get("subscription_id")
-        return await repository.get_subscription(session, subscription_id) if subscription_id else None
+        return repository.get_subscription(session, subscription_id) if subscription_id else None
 
     logger.debug("Ignoring unhandled Paddle event type %s", event.event_type)
     return None

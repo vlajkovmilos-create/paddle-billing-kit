@@ -4,10 +4,13 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import text
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
+from sqlalchemy.orm import sessionmaker
 
 from paddle_billing_kit import MIGRATIONS_LOCATION, PaddleSettings
+from paddle_billing_kit.db import TransactionRunner
 
 ALEMBIC_ENV_DIR = Path(__file__).parent / "alembic_env"
 
@@ -75,11 +78,30 @@ async def engine(database_url):
     await engine.dispose()
 
 
-@pytest.fixture
-async def session_factory(engine):
+@pytest.fixture(scope="session")
+def sync_engine(database_url, engine):
+    url = make_url(database_url)
+    query = dict(url.query)
+    if "ssl" in query:
+        query["sslmode"] = query.pop("ssl")
+    sync_engine = create_engine(url.set(drivername="postgresql+psycopg2", query=query))
+    yield sync_engine
+    sync_engine.dispose()
+
+
+@pytest.fixture(params=["async", "sync"])
+async def session_factory(request, engine, sync_engine):
+    """Every DB test runs against both supported factory types."""
     async with engine.begin() as conn:
         await conn.execute(text("TRUNCATE subscriptions, paddle_events RESTART IDENTITY"))
-    return async_sessionmaker(engine)
+    if request.param == "async":
+        return async_sessionmaker(engine)
+    return sessionmaker(sync_engine)
+
+
+async def db_scalar(session_factory, stmt):
+    """Read one value regardless of the factory type."""
+    return await TransactionRunner(session_factory)(lambda session: session.scalar(stmt))
 
 
 @pytest.fixture
@@ -110,7 +132,6 @@ def seed(settings, session_factory):
 
     async def _seed(**kwargs):
         snapshot = SubscriptionSnapshot.from_payload(subscription_data(**kwargs))
-        async with session_factory() as session, session.begin():
-            return await apply_snapshot(session, settings, snapshot)
+        return await TransactionRunner(session_factory)(lambda session: apply_snapshot(session, settings, snapshot))
 
     return _seed

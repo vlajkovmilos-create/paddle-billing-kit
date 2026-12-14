@@ -1,6 +1,6 @@
 # paddle-billing-kit
 
-Reusable [Paddle Billing](https://developer.paddle.com) integration for **FastAPI + SQLAlchemy 2.0 (async) + Alembic + PostgreSQL** (works with Neon). Built on the official [`paddle-python-sdk`](https://github.com/PaddleHQ/paddle-python-sdk).
+Reusable [Paddle Billing](https://developer.paddle.com) integration for **FastAPI + SQLAlchemy 2.0 (async or sync) + Alembic + PostgreSQL** (works with Neon). Built on the official [`paddle-python-sdk`](https://github.com/PaddleHQ/paddle-python-sdk).
 
 > The SDK's import name is `paddle_billing`, so this package is imported as `paddle_billing_kit`.
 
@@ -14,9 +14,14 @@ What you get:
 ## Install
 
 ```bash
-pip install "paddle-billing-kit @ git+https://github.com/vlajkovmilos-create/paddle-billing-kit.git@main"
+# async app (asyncpg):
+pip install "paddle-billing-kit[asyncpg] @ git+https://github.com/vlajkovmilos-create/paddle-billing-kit.git@main"
+# sync app (psycopg2):
+pip install "paddle-billing-kit[psycopg2] @ git+https://github.com/vlajkovmilos-create/paddle-billing-kit.git@main"
 # or, while developing: pip install -e /path/to/paddle-billing-kit
 ```
+
+Requires Python 3.11+, SQLAlchemy 2.0+, pydantic-settings 2.5+, FastAPI 0.110+, Alembic 1.13+.
 
 ## Configuration
 
@@ -64,11 +69,32 @@ async def dashboard(plan: str = Depends(billing.require_plan("basic"))):
     return {"plan": plan}
 ```
 
+### Sync SQLAlchemy apps
+
+Pass a regular `sessionmaker` instead. The public API stays the same (`await billing.…`). Database work runs in Starlette's threadpool, so it never blocks the event loop and uses your existing engine and pool:
+
+```python
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+engine = create_engine(os.environ["DATABASE_URL"])  # postgresql+psycopg2://…
+billing = PaddleBilling(settings=PaddleSettings(), session_factory=sessionmaker(engine), current_user_id=...)
+```
+
+To check access from sync code inside your own session and transaction (e.g. a `def` route or a cron task), use:
+
+```python
+plan = billing.get_active_plan_sync(db, user_id)  # db: sqlalchemy.orm.Session
+```
+
+> SQLAlchemy 2.1 changed the default driver for `postgresql://` to psycopg 3. With psycopg2, write `postgresql+psycopg2://` explicitly. The CLI already does this.
+
 `require_plan` returns **401** if `current_user_id` returns `None`. It returns **403** with
 `{"error": "plan_required", "required_plan": ..., "current_plan": ...}` if the user's plan ranks lower than `min_plan`.
 
 ### Neon notes
 
+- psycopg2 accepts Neon's URL as is.
 - `to_asyncpg_url` converts Neon's `postgresql://…?sslmode=require&channel_binding=require` into a URL asyncpg accepts.
 - If you use the **pooled** host (`-pooler`, PgBouncer in transaction mode), disable asyncpg's statement cache:
   `create_async_engine(url, connect_args={"statement_cache_size": 0})`.

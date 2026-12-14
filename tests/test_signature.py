@@ -5,7 +5,7 @@ from sqlalchemy import func, select
 
 from paddle_billing_kit import PaddleEvent, build_signature_header, verify_signature
 
-from .conftest import WEBHOOK_SECRET
+from .conftest import WEBHOOK_SECRET, db_scalar
 from .factories import event, signed, subscription_data
 
 BODY = b'{"event_id":"evt_1","event_type":"subscription.created"}'
@@ -69,8 +69,7 @@ def test_sdk_test_mode_env_does_not_disable_replay_protection(monkeypatch):
 
 
 async def _event_count(session_factory) -> int:
-    async with session_factory() as s:
-        return await s.scalar(select(func.count()).select_from(PaddleEvent))
+    return await db_scalar(session_factory, select(func.count()).select_from(PaddleEvent))
 
 
 async def test_endpoint_rejects_bad_signature_without_db_writes(client, session_factory):

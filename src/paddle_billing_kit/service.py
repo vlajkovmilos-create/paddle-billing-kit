@@ -14,10 +14,11 @@ from paddle_billing.Resources.Shared.Operations import Pager
 from paddle_billing.Resources.Subscriptions.Operations import ListSubscriptions, UpdateSubscription
 from paddle_billing.Resources.Subscriptions.Operations.Update import SubscriptionUpdateItem
 from sqlalchemy import func, update
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import Session
 
 from paddle_billing_kit import handlers, repository, sdk
 from paddle_billing_kit.config import PaddleSettings
+from paddle_billing_kit.db import SessionFactory, TransactionRunner
 from paddle_billing_kit.handlers import SkipEvent, SubscriptionSnapshot, WebhookEvent
 from paddle_billing_kit.models import PaddleEvent, Subscription
 
@@ -81,17 +82,18 @@ class PaddleBilling:
     def __init__(
         self,
         settings: PaddleSettings,
-        session_factory: async_sessionmaker[AsyncSession],
+        session_factory: SessionFactory,
         current_user_id: Callable[..., Any] | None = None,
         paddle_client: Client | None = None,
     ) -> None:
         """
+        :param session_factory: ``async_sessionmaker`` (async apps) or ``sessionmaker`` (sync apps).
         :param current_user_id: the host app's FastAPI dependency returning the
             authenticated user's id; required only for ``require_plan``.
         :param paddle_client: pre-built SDK client (mainly for tests); built from settings otherwise.
         """
         self.settings = settings
-        self._session_factory = session_factory
+        self._tx = TransactionRunner(session_factory)
         self._current_user_id = current_user_id
         self._client = paddle_client
         self._hooks: dict[str, list[Hook]] = defaultdict(list)
@@ -107,9 +109,11 @@ class PaddleBilling:
 
     async def get_active_plan(self, user_id: str | int) -> str:
         """Highest plan among the user's active subscriptions, else the default plan."""
-        async with self._session_factory() as session:
-            subscriptions = await repository.list_user_subscriptions(session, str(user_id))
-        best = self._best_active(subscriptions)
+        return await self._tx(lambda session: self.get_active_plan_sync(session, user_id))
+
+    def get_active_plan_sync(self, session: Session, user_id: str | int) -> str:
+        """Same as ``get_active_plan``, using the caller's sync session (and transaction)."""
+        best = self._best_active(repository.list_user_subscriptions(session, str(user_id)))
         return best.plan if best and best.plan else self.settings.default_plan
 
     def require_plan(self, min_plan: str) -> Callable[..., Awaitable[str]]:
@@ -128,8 +132,7 @@ class PaddleBilling:
 
     async def create_portal_session(self, user_id: str | int) -> PortalLinks:
         """Create an authenticated customer portal session for the user."""
-        async with self._session_factory() as session:
-            subscriptions = await repository.list_user_subscriptions(session, str(user_id))
+        subscriptions = await self._tx(lambda session: repository.list_user_subscriptions(session, str(user_id)))
         if not subscriptions:
             raise NoCustomerError(f"user {user_id} has no Paddle customer")
         customer_id = subscriptions[0].paddle_customer_id
@@ -157,8 +160,7 @@ class PaddleBilling:
         if new_plan is None:
             raise UnknownPriceError(f"{new_price_id} is not in PADDLE_PRICE_PLANS")
 
-        async with self._session_factory() as session:
-            subscriptions = await repository.list_user_subscriptions(session, str(user_id))
+        subscriptions = await self._tx(lambda session: repository.list_user_subscriptions(session, str(user_id)))
         changeable = [s for s in subscriptions if s.status in _CHANGEABLE_STATUSES]
         if not changeable:
             raise NoActiveSubscriptionError(f"user {user_id} has no active subscription")
@@ -190,10 +192,8 @@ class PaddleBilling:
             ),
         )
         # Store Paddle's answer right away; the subscription.updated webhook will confirm it.
-        async with self._session_factory() as session, session.begin():
-            row = await handlers.apply_snapshot(session, self.settings, SubscriptionSnapshot.from_entity(updated))
-            session.expunge(row)
-        return row
+        snapshot = SubscriptionSnapshot.from_entity(updated)
+        return await self._tx(lambda session: handlers.apply_snapshot(session, self.settings, snapshot))
 
     async def reconcile_all(self) -> ReconcileReport:
         """Pull every subscription from Paddle and repair local state (run daily).
@@ -207,6 +207,12 @@ class PaddleBilling:
             collection = self.client.subscriptions.list(ListSubscriptions(pager=Pager(per_page=200)))
             return [SubscriptionSnapshot.from_entity(sub) for sub in collection]
 
+        def reconcile_one(session: Session, snapshot: SubscriptionSnapshot) -> bool:
+            before = repository.get_subscription(session, snapshot.subscription_id)
+            before_state = _state(before) if before else None
+            row = handlers.apply_snapshot(session, self.settings, snapshot)
+            return _state(row) != before_state
+
         snapshots = await sdk.call(fetch_all)
         seen: set[str] = set()
 
@@ -214,20 +220,15 @@ class PaddleBilling:
             report.checked += 1
             seen.add(snapshot.subscription_id)
             try:
-                async with self._session_factory() as session, session.begin():
-                    before = await repository.get_subscription(session, snapshot.subscription_id)
-                    before_state = _state(before) if before else None
-                    row = await handlers.apply_snapshot(session, self.settings, snapshot)
-                    if _state(row) != before_state:
-                        report.updated += 1
+                if await self._tx(lambda session, snap=snapshot: reconcile_one(session, snap)):
+                    report.updated += 1
             except SkipEvent:
                 report.skipped.append(snapshot.subscription_id)
             except Exception as exc:
                 logger.exception("Reconcile failed for %s", snapshot.subscription_id)
                 report.errors[snapshot.subscription_id] = repr(exc)
 
-        async with self._session_factory() as session:
-            local_ids = await repository.list_subscription_ids(session)
+        local_ids = await self._tx(repository.list_subscription_ids)
         report.missing_in_paddle = sorted(set(local_ids) - seen)
         logger.info("Paddle reconcile finished: %s", report)
         return report
@@ -258,46 +259,46 @@ class PaddleBilling:
     async def process_event(self, event: WebhookEvent) -> ProcessResult:
         """Idempotently apply a verified webhook event."""
         # Step 1: persist the delivery on its own, so a failed attempt stays visible.
-        async with self._session_factory() as session, session.begin():
-            await repository.record_event(
+        await self._tx(
+            lambda session: repository.record_event(
                 session, event.event_id, event.event_type, event.occurred_at, event.payload
             )
+        )
 
         # Step 2: lock, check, apply and mark processed in one transaction.
         try:
-            async with self._session_factory() as session, session.begin():
-                stored = await repository.lock_event(session, event.event_id)
-                assert stored is not None
-                if stored.processed:
-                    return ProcessResult.DUPLICATE
-                subscription: Subscription | None = None
-                try:
-                    async with session.begin_nested():
-                        subscription = await handlers.handle_event(session, self.settings, event)
-                    stored.error = None
-                    result = ProcessResult.PROCESSED
-                except SkipEvent as exc:
-                    logger.warning("Paddle event %s skipped: %s", event.event_id, exc)
-                    stored.error = f"skipped: {exc}"
-                    result = ProcessResult.SKIPPED
-                stored.processed = True
-                stored.processed_at = func.now()
-                if subscription is not None:
-                    # Detach so hooks can read it after commit without lazy loads.
-                    session.expunge(subscription)
+            result, subscription = await self._tx(lambda session: self._apply_event(session, event))
         except Exception as exc:
             await self._record_error(event.event_id, exc)
             raise
 
-        await self._run_hooks(event, subscription)
+        if result is not ProcessResult.DUPLICATE:
+            await self._run_hooks(event, subscription)
         return result
 
-    async def _record_error(self, event_id: str, exc: Exception) -> None:
+    def _apply_event(self, session: Session, event: WebhookEvent) -> tuple[ProcessResult, Subscription | None]:
+        stored = repository.lock_event(session, event.event_id)
+        assert stored is not None
+        if stored.processed:
+            return ProcessResult.DUPLICATE, None
+        subscription: Subscription | None = None
         try:
-            async with self._session_factory() as session, session.begin():
-                await session.execute(
-                    update(PaddleEvent).where(PaddleEvent.event_id == event_id).values(error=repr(exc)[:2000])
-                )
+            with session.begin_nested():
+                subscription = handlers.handle_event(session, self.settings, event)
+            stored.error = None
+            result = ProcessResult.PROCESSED
+        except SkipEvent as exc:
+            logger.warning("Paddle event %s skipped: %s", event.event_id, exc)
+            stored.error = f"skipped: {exc}"
+            result = ProcessResult.SKIPPED
+        stored.processed = True
+        stored.processed_at = func.now()
+        return result, subscription
+
+    async def _record_error(self, event_id: str, exc: Exception) -> None:
+        stmt = update(PaddleEvent).where(PaddleEvent.event_id == event_id).values(error=repr(exc)[:2000])
+        try:
+            await self._tx(lambda session: session.execute(stmt))
         except Exception:
             logger.exception("Could not record error for Paddle event %s", event_id)
 

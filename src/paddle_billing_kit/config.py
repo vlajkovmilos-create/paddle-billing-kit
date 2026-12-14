@@ -1,7 +1,7 @@
-from typing import Annotated, Literal
+from typing import Literal
 
 from pydantic import SecretStr, field_validator, model_validator
-from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
 
 ProrationMode = Literal[
@@ -27,8 +27,10 @@ class PaddleSettings(BaseSettings):
     webhook_secret: SecretStr
     # JSON object in env: {"pri_123": "pro", ...}
     price_plans: dict[str, str]
-    # Comma-separated in env, lowest plan first: "free,basic,pro"
-    plan_order: Annotated[list[str], NoDecode]
+    # Comma-separated in env, lowest plan first: "free,basic,pro". Always a list after
+    # validation; the "| str" only lets pydantic-settings (any version >= 2.5) pass the raw
+    # string through when it is not JSON instead of failing.
+    plan_order: list[str] | str
     # Keep access while Paddle retries a failed renewal (dunning).
     past_due_is_active: bool = True
     # Max allowed clock difference for Paddle-Signature timestamps (replay protection).

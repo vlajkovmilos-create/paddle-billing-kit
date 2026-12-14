@@ -4,6 +4,7 @@ from sqlalchemy import select
 
 from paddle_billing_kit import Subscription
 
+from .conftest import db_scalar
 from .factories import BASE_TIME, event, iso, signed, subscription_data
 
 
@@ -15,8 +16,7 @@ async def send(client, event_type, data, **kwargs):
 
 
 async def load(session_factory, sub_id="sub_01") -> Subscription:
-    async with session_factory() as s:
-        return await s.scalar(select(Subscription).where(Subscription.paddle_subscription_id == sub_id))
+    return await db_scalar(session_factory, select(Subscription).where(Subscription.paddle_subscription_id == sub_id))
 
 
 def at(minutes: int):

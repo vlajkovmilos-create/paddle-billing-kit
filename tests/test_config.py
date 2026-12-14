@@ -58,3 +58,12 @@ def test_past_due_counts_as_active_by_default():
 def test_rejects_invalid_config(overrides):
     with pytest.raises(ValidationError):
         make_settings(**overrides)
+
+
+def test_plan_order_accepts_json_list(monkeypatch):
+    monkeypatch.setenv("PADDLE_API_KEY", "key")
+    monkeypatch.setenv("PADDLE_CLIENT_TOKEN", "token")
+    monkeypatch.setenv("PADDLE_WEBHOOK_SECRET", "secret")
+    monkeypatch.setenv("PADDLE_PRICE_PLANS", '{"pri_1": "pro"}')
+    monkeypatch.setenv("PADDLE_PLAN_ORDER", '["free", "pro"]')
+    assert PaddleSettings().plan_order == ["free", "pro"]

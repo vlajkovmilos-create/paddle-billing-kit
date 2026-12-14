@@ -4,6 +4,7 @@ from sqlalchemy import func, select
 
 from paddle_billing_kit import PaddleEvent, Subscription, handlers
 
+from .conftest import db_scalar
 from .factories import event, signed, subscription_data
 
 
@@ -13,13 +14,11 @@ async def post(client, payload):
 
 
 async def count(session_factory, model) -> int:
-    async with session_factory() as s:
-        return await s.scalar(select(func.count()).select_from(model))
+    return await db_scalar(session_factory, select(func.count()).select_from(model))
 
 
 async def get_event(session_factory, event_id) -> PaddleEvent:
-    async with session_factory() as s:
-        return await s.scalar(select(PaddleEvent).where(PaddleEvent.event_id == event_id))
+    return await db_scalar(session_factory, select(PaddleEvent).where(PaddleEvent.event_id == event_id))
 
 
 async def test_duplicate_delivery_is_processed_once(client, billing, session_factory):
@@ -65,12 +64,12 @@ async def test_failed_processing_returns_500_and_retry_succeeds(client, session_
     original = handlers.handle_event
     attempts = 0
 
-    async def flaky(*args, **kwargs):
+    def flaky(*args, **kwargs):
         nonlocal attempts
         attempts += 1
         if attempts == 1:
             raise RuntimeError("db hiccup")
-        return await original(*args, **kwargs)
+        return original(*args, **kwargs)
 
     monkeypatch.setattr(handlers, "handle_event", flaky)
     payload = event("subscription.created", subscription_data())

@@ -5,13 +5,13 @@ from typing import Any
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
 
 from paddle_billing_kit.models import PaddleEvent, Subscription
 
 
-async def record_event(
-    session: AsyncSession, event_id: str, event_type: str, occurred_at: datetime, payload: dict[str, Any]
+def record_event(
+    session: Session, event_id: str, event_type: str, occurred_at: datetime, payload: dict[str, Any]
 ) -> None:
     """Insert the event once; duplicates are silently ignored."""
     stmt = (
@@ -19,36 +19,36 @@ async def record_event(
         .values(event_id=event_id, type=event_type, occurred_at=occurred_at, payload=payload)
         .on_conflict_do_nothing(index_elements=[PaddleEvent.event_id])
     )
-    await session.execute(stmt)
+    session.execute(stmt)
 
 
-async def lock_event(session: AsyncSession, event_id: str) -> PaddleEvent | None:
+def lock_event(session: Session, event_id: str) -> PaddleEvent | None:
     """Row lock serializes concurrent deliveries of the same event."""
     stmt = select(PaddleEvent).where(PaddleEvent.event_id == event_id).with_for_update()
-    return await session.scalar(stmt)
+    return session.scalar(stmt)
 
 
-async def get_subscription(session: AsyncSession, paddle_subscription_id: str) -> Subscription | None:
+def get_subscription(session: Session, paddle_subscription_id: str) -> Subscription | None:
     stmt = select(Subscription).where(Subscription.paddle_subscription_id == paddle_subscription_id)
-    return await session.scalar(stmt)
+    return session.scalar(stmt)
 
 
-async def get_user_id_for_subscription(session: AsyncSession, paddle_subscription_id: str) -> str | None:
+def get_user_id_for_subscription(session: Session, paddle_subscription_id: str) -> str | None:
     stmt = select(Subscription.user_id).where(Subscription.paddle_subscription_id == paddle_subscription_id)
-    return await session.scalar(stmt)
+    return session.scalar(stmt)
 
 
-async def list_user_subscriptions(session: AsyncSession, user_id: str) -> list[Subscription]:
+def list_user_subscriptions(session: Session, user_id: str) -> list[Subscription]:
     stmt = (
         select(Subscription)
         .where(Subscription.user_id == user_id)
         .order_by(Subscription.updated_at.desc(), Subscription.id.desc())
     )
-    return list(await session.scalars(stmt))
+    return list(session.scalars(stmt))
 
 
-async def upsert_subscription(
-    session: AsyncSession,
+def upsert_subscription(
+    session: Session,
     *,
     user_id: str,
     paddle_customer_id: str,
@@ -96,9 +96,9 @@ async def upsert_subscription(
             Subscription.last_event_at <= stmt.excluded.last_event_at,
         ),
     ).returning(Subscription)
-    result = await session.scalars(stmt, execution_options={"populate_existing": True})
+    result = session.scalars(stmt, execution_options={"populate_existing": True})
     return result.one_or_none()
 
 
-async def list_subscription_ids(session: AsyncSession) -> list[str]:
-    return list(await session.scalars(select(Subscription.paddle_subscription_id)))
+def list_subscription_ids(session: Session) -> list[str]:
+    return list(session.scalars(select(Subscription.paddle_subscription_id)))
